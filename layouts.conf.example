@@ -1,0 +1,53 @@
+# Dashboard layouts.  Read by ~/.local/bin/dashboard
+#
+# A layout is a tree of splits, written inline:
+#
+#   h[ a b c ]      a, b and c side by side, left to right
+#   v[ a b ]        a above b
+#   cava            a pane running `cava`
+#   shell           a pane that is just a shell prompt
+#   cava:3          ...given 3 shares of the space its parent hands out
+#   lavat {-o font_size=5}      extra flags for this one pane's terminal
+#   "btop -p 0"     quote a command that has spaces in it
+#
+# Sizes are relative to whatever sits beside them and default to 1 -- a group
+# counts as one thing too, so `v[ cava:3 peaclock:2 ]:3` claims 3 shares from
+# its own parent and divides them 3:2 inside.  Groups nest as deep as you like.
+#
+# Panes open one at a time and tile: the first fills the screen, the next splits
+# it, and so on.  The order comes from the tree, so it always puts the coarse
+# blocks down first and then subdivides them.
+#
+# Run `dashboard` for the default layout, `dashboard <name>` for another, and
+# `dashboard --list` to see what is here.
+
+[options]
+terminal = kitty
+default  = dashboard
+# seconds between one pane opening and the next
+delay    = 0.2
+
+
+# The full desk: visualiser and clock down the left, a shell and Claude in the
+# middle, screensavers down the right.
+[layout dashboard]
+h[
+    v[
+        h[
+            cava
+            shell
+        ]:2
+        lyrics
+    ]:3
+    claude:3
+    v[ lavat  pipes.sh ]  # lavat too blocky? lavat {-o font_size=5}
+]
+
+
+# Nothing to do, just something to look at.
+[layout ambient]
+h[
+    pipes.sh
+    v[ cava:3  lyrics:2 ]:3
+    lavat
+]

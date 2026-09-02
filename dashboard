@@ -1,0 +1,831 @@
+#!/usr/bin/env python3
+"""Bring the current Hyprland workspace to one of the layouts in layouts.conf.
+
+Reads ~/.config/dashboard/layouts.conf, which writes each layout as a tree of
+splits -- `h[ a b ]` side by side, `v[ a b ]` stacked, `:n` for relative size.
+On an empty workspace the panes open one at a time and split each other, so you
+watch the layout assemble itself.
+
+On a workspace that already has windows it does as little as possible:
+
+  * windows already in the right place are left alone -- not moved, not
+    reopened, and never floated;
+  * a boundary that has drifted is nudged back;
+  * missing panes are opened and tiled into the gap they belong in.
+
+Windows are identified by what is actually running inside them, so the terminal
+you typed `dashboard` into becomes the layout's `shell` pane.  Anything that has
+to be closed -- a window not in the layout, or an arrangement that cannot be
+reshaped without reopening -- is listed and asked about first.
+
+Why the pane order is not configurable: Hyprland's dwindle layout does not store
+"window X sits at position Y".  It stores a series of cuts, and every new window
+splits an existing one in half.  The order windows open in therefore *is* the
+layout.  The written tree is the tree dwindle builds, so the script just walks it
+top-down.
+
+Usage:
+    dashboard                 the default layout, on the current workspace
+    dashboard ambient         a different layout from the config
+    dashboard --list          which layouts exist
+    dashboard --delay 1.5     slower reveal when opening panes
+    dashboard --yes           don't ask before closing windows
+    dashboard --rebuild       close everything and build from scratch
+    dashboard --workspace 4   act on another workspace
+    dashboard --verbose       explain what it decides to do
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+CONFIG = os.path.expanduser("~/.config/dashboard/layouts.conf")
+
+# Processes that mean "this terminal is just sitting at a prompt".  A window
+# running only these is a candidate for a pane with no command of its own.
+SHELLS = {"fish", "bash", "zsh", "sh", "dash", "python3", "dashboard", "kitten",
+          "starship", "direnv", "zoxide", "ps", "hyprctl", "setsid"}
+
+
+def die(*lines):
+    sys.exit("\n".join(["dashboard: " + lines[0]] +
+                       ["           " + l for l in lines[1:]]))
+
+
+# --------------------------------------------------------------------------
+# the config file
+# --------------------------------------------------------------------------
+
+COMMENT = re.compile(r"(?:^|\s)#.*$")
+
+
+def load_config(path):
+    """[options] holds key = value; each [layout NAME] holds one split tree."""
+    options, layouts, target = {}, {}, None
+    try:
+        lines = open(path).read().splitlines()
+    except FileNotFoundError:
+        die(f"no config at {path}")
+
+    for raw in lines:
+        line = COMMENT.sub("", raw).strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            head = line[1:-1].split()
+            if head[:1] == ["options"]:
+                target = None
+            elif head[:1] == ["layout"] and len(head) == 2:
+                target = head[1]
+                layouts[target] = []
+            else:
+                die(f"expected [options] or [layout NAME], got {line}")
+            continue
+        if target is None:
+            if "=" not in line:
+                die(f"expected key = value in [options]: {raw.strip()}")
+            key, _, value = line.partition("=")
+            options[key.strip()] = value.strip()
+        else:
+            layouts[target].append(line)
+
+    if not layouts:
+        die(f"{path} defines no layouts")
+    return options, {name: " ".join(body) for name, body in layouts.items()}
+
+
+# --------------------------------------------------------------------------
+# reading a split tree
+# --------------------------------------------------------------------------
+
+TOKEN = re.compile(r"""
+      (?P<open>[hv]\[)
+    | (?P<close>\])
+    | (?P<size>:\s*[0-9]+(?:\.[0-9]+)?)
+    | (?P<extra>\{[^}]*\})
+    | (?P<quoted>"[^"]*")
+    | (?P<word>[^\s\[\]:{}]+)
+""", re.VERBOSE)
+
+
+def scan(text, name):
+    tokens, pos = [], 0
+    for m in TOKEN.finditer(text):
+        if text[pos:m.start()].strip():
+            die(f"layout '{name}': cannot read {text[pos:m.start()].strip()!r}")
+        pos = m.end()
+        tokens.append((m.lastgroup, m.group()))
+    if text[pos:].strip():
+        die(f"layout '{name}': cannot read {text[pos:].strip()!r}")
+    return tokens
+
+
+class Spec:
+    """Straight from the file: a leaf, or a group with any number of children."""
+
+    def __init__(self, command=None, extra="", axis=None, kids=None, size=None):
+        self.command, self.extra = command, extra
+        self.axis, self.kids, self.size = axis, kids, size
+
+    @property
+    def is_leaf(self):
+        return self.kids is None
+
+
+def parse(text, name):
+    tokens, i = scan(text, name), 0
+
+    def suffixes():
+        nonlocal i
+        size, extra = None, ""
+        while i < len(tokens) and tokens[i][0] in ("size", "extra"):
+            kind, val = tokens[i]
+            i += 1
+            if kind == "size":
+                size = float(val[1:])
+                if size <= 0:
+                    die(f"layout '{name}': a size must be more than 0")
+            else:
+                extra = val[1:-1].strip()
+        return size, extra
+
+    def node():
+        nonlocal i
+        if i >= len(tokens):
+            die(f"layout '{name}': it ends in the middle of a group")
+        kind, val = tokens[i]
+        i += 1
+
+        if kind == "open":
+            # h[ ] lays its children out left to right, v[ ] top to bottom
+            axis = "row" if val[0] == "h" else "col"
+            kids = []
+            while i < len(tokens) and tokens[i][0] != "close":
+                kids.append(node())
+            if i >= len(tokens):
+                die(f"layout '{name}': a {val} group is missing its ]")
+            i += 1
+            size, _ = suffixes()
+            if not kids:
+                die(f"layout '{name}': {val} ] is empty")
+            if len(kids) == 1:                    # a group of one is just itself
+                if size is not None:
+                    kids[0].size = size
+                return kids[0]
+            return Spec(axis=axis, kids=kids, size=size)
+
+        if kind in ("word", "quoted"):
+            command = val[1:-1] if kind == "quoted" else val
+            size, extra = suffixes()
+            # `shell` is the pane that runs nothing and just gives you a prompt
+            return Spec(command="" if command == "shell" else command,
+                        extra=extra, size=size)
+
+        die(f"layout '{name}': unexpected {val!r}")
+
+    tree = node()
+    if i != len(tokens):
+        die(f"layout '{name}': {tokens[i][1]!r} is left over at the end",
+            "wrap the whole layout in one h[ ] or v[ ] group")
+    return tree
+
+
+# --------------------------------------------------------------------------
+# the tree dwindle will build
+# --------------------------------------------------------------------------
+
+class Node:
+    """A leaf is one pane; a branch is one cut, with exactly two sides."""
+
+    def __init__(self, command=None, extra="", axis=None,
+                 first=None, second=None, weight=1.0):
+        self.name = None              # filled in once the whole tree is read
+        self.command, self.extra = command, extra
+        self.axis = axis              # "row" = side by side, "col" = stacked
+        self.first = first            # the side that already existed
+        self.second = second          # the side a new window is added to
+        self.weight = weight
+        self.box = None               # pixels, once the monitor is known
+
+    @property
+    def is_leaf(self):
+        return self.axis is None
+
+    def first_leaf(self):
+        return self if self.is_leaf else self.first.first_leaf()
+
+    def names(self):
+        if self.is_leaf:
+            return [self.name]
+        return self.first.names() + self.second.names()
+
+
+def binarise(spec):
+    """Turn `h[ a b c ]` into cuts, because dwindle only ever splits in two.
+
+    Peeling the first child off and leaving the rest as one group also keeps a
+    cut's first side free of another cut in the same direction, which is what
+    makes "resize this window to move that boundary" predictable further down.
+    """
+    if spec.is_leaf:
+        return Node(command=spec.command, extra=spec.extra,
+                    weight=spec.size if spec.size is not None else 1.0)
+
+    def fold(kids):
+        if len(kids) == 1:
+            return kids[0]
+        rest = fold(kids[1:])
+        rest.weight = sum(k.weight for k in kids[1:])
+        return Node(axis=spec.axis, first=kids[0], second=rest,
+                    weight=sum(k.weight for k in kids))
+
+    node = fold([binarise(k) for k in spec.kids])
+    # A group counts as one thing beside its siblings, whatever is inside it
+    node.weight = spec.size if spec.size is not None else 1.0
+    return node
+
+
+def name_panes(root):
+    """Panes are known by what they run, which is what the messages say too."""
+    counts = {}
+    for leaf in (n for n in walk(root) if n.is_leaf):
+        base = os.path.basename(leaf.command.split()[0]) if leaf.command \
+            else "shell"
+        counts[base] = counts.get(base, 0) + 1
+        leaf.name = base if counts[base] == 1 else f"{base}#{counts[base]}"
+
+
+def walk(node):
+    yield node
+    if not node.is_leaf:
+        yield from walk(node.first)
+        yield from walk(node.second)
+
+
+def branches_top_down(root):
+    """Cuts breadth-first: big blocks first, then subdivided.
+
+    Order matters twice over.  It gives the coarse-to-fine reveal, and it means
+    that when a cut is reached both its sides are still single windows -- which
+    is the only time a resize can move that particular boundary.
+    """
+    out, queue = [], [root]
+    while queue:
+        node = queue.pop(0)
+        if not node.is_leaf:
+            out.append(node)
+            queue += [node.first, node.second]
+    return out
+
+
+def handle_for(node, axis):
+    """A leaf whose nearest same-direction ancestor is this cut, so resizing it
+    moves this boundary rather than one nested inside."""
+    if node.is_leaf:
+        return node.name
+    if node.axis == axis:
+        return None
+    return handle_for(node.first, axis) or handle_for(node.second, axis)
+
+
+def plan_inserts(cuts, present):
+    """Which panes still have to open, in order, and what each one splits.
+
+    Worked out before anything is spawned, so the one arrangement that cannot be
+    repaired is reported while the screen is still untouched.
+    """
+    have, steps = set(present), []
+    for cut in cuts:
+        first = [n for n in cut.first.names() if n in have]
+        second = [n for n in cut.second.names() if n in have]
+        if first and second:
+            continue                       # this cut already exists on screen
+        if not first and not second:
+            continue                       # an ancestor cut will seed it first
+        # The side that exists fills the whole of this cut's region, and a new
+        # window can only ever split a single window in half -- so this is only
+        # possible when that side is exactly one window.
+        side = first or second
+        if len(side) > 1:
+            missing = sorted(set(cut.first.names() + cut.second.names()) - have)
+            return steps, (f"{', '.join(missing)} cannot be tiled back in -- the "
+                           f"space it belongs in is shared by "
+                           f"{', '.join(sorted(side))}, and a new window can only "
+                           f"split a single window, not a group.")
+        adding_second = bool(first)
+        target = (cut.second if adding_second else cut.first).first_leaf()
+        steps.append((cut, side[0], target.name, adding_second))
+        have.add(target.name)
+    return steps, None
+
+
+# --------------------------------------------------------------------------
+# reading the tree that is actually on screen
+# --------------------------------------------------------------------------
+
+def infer_tree(wins):
+    """Rebuild the split tree from where the windows physically are.
+
+    Hyprland exposes no tree, but a dwindle layout is always a series of
+    straight cuts, so the same recursion that reads the written layout reads the
+    screen.  Returns None if the windows are not in such an arrangement.
+    """
+    if len(wins) == 1:
+        return ("leaf", wins[0]["address"])
+    for axis, i in (("row", 0), ("col", 1)):
+        ordered = sorted(wins, key=lambda w: w["at"][i])
+        for n in range(1, len(ordered)):
+            near, far = ordered[:n], ordered[n:]
+            if max(w["at"][i] + w["size"][i] for w in near) <= \
+                    min(w["at"][i] for w in far):
+                a, b = infer_tree(near), infer_tree(far)
+                return None if a is None or b is None else (axis, a, b)
+    return None
+
+
+def prune(node, present):
+    """The target tree as it should look with only `present` panes open."""
+    if node.is_leaf:
+        return ("leaf", node.name) if node.name in present else None
+    a, b = prune(node.first, present), prune(node.second, present)
+    if a and b:
+        return (node.axis, a, b)
+    return a or b
+
+
+def shape(tree):
+    return "leaf" if tree[0] == "leaf" else (tree[0], shape(tree[1]), shape(tree[2]))
+
+
+def tree_leaves(tree):
+    if tree[0] == "leaf":
+        return [tree[1]]
+    return tree_leaves(tree[1]) + tree_leaves(tree[2])
+
+
+# --------------------------------------------------------------------------
+# geometry
+# --------------------------------------------------------------------------
+
+def hyprctl_json(*args):
+    return json.loads(subprocess.run(["hyprctl", "-j", *args],
+                                     capture_output=True, text=True).stdout)
+
+
+class Geometry:
+    """The pixels a workspace has to give out, and the gaps between panes."""
+
+    def __init__(self, monitor):
+        # reserved is [left, top, right, bottom] -- verified against a live
+        # window, not the docs, which describe a different order.
+        left, top, right, bottom = monitor["reserved"]
+        self.x0 = monitor["x"] + left
+        self.y0 = monitor["y"] + top
+        self.x1 = monitor["x"] + monitor["width"] - right
+        self.y1 = monitor["y"] + monitor["height"] - bottom
+
+        border = hyprctl_json("getoption", "general:border_size")["int"]
+        # gaps come back css-style ("5 5 5 5"); a uniform layout needs only one
+        self.outer = int(hyprctl_json("getoption", "general:gaps_out")
+                         ["css"].split()[0]) + border
+        self.inner = int(hyprctl_json("getoption", "general:gaps_in")
+                         ["css"].split()[0]) + border
+
+    def assign(self, node, box=None):
+        """Hand each node its share of the screen, splitting by weight.
+
+        Every boundary is rounded once, here, and both sides read the same
+        rounded number -- so panes cannot drift a pixel apart from each other.
+        """
+        node.box = box = box or (self.x0, self.y0, self.x1, self.y1)
+        if node.is_leaf:
+            return
+        x0, y0, x1, y1 = box
+        share = node.first.weight / (node.first.weight + node.second.weight)
+        if node.axis == "row":
+            cut = x0 + round((x1 - x0) * share)
+            self.assign(node.first, (x0, y0, cut, y1))
+            self.assign(node.second, (cut, y0, x1, y1))
+        else:
+            cut = y0 + round((y1 - y0) * share)
+            self.assign(node.first, (x0, y0, x1, cut))
+            self.assign(node.second, (x0, cut, x1, y1))
+
+    def size(self, node):
+        """An edge against the screen gets the outer gap, an edge against
+        another window the inner gap -- two neighbours each giving up the inner
+        gap is what forms the gutter between them."""
+        x0, y0, x1, y1 = node.box
+        pad_l = self.outer if x0 == self.x0 else self.inner
+        pad_r = self.outer if x1 == self.x1 else self.inner
+        pad_t = self.outer if y0 == self.y0 else self.inner
+        pad_b = self.outer if y1 == self.y1 else self.inner
+        return (x1 - pad_r) - (x0 + pad_l), (y1 - pad_b) - (y0 + pad_t)
+
+
+# --------------------------------------------------------------------------
+# talking to hyprland
+# --------------------------------------------------------------------------
+
+def lua(code):
+    # hyprctl reads a leading "--" as a CLI flag, so the space matters
+    return subprocess.run(["hyprctl", "repl", " " + code],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def with_window(addr, body):
+    lua(f'for _,w in ipairs(hl.get_windows()) do '
+        f'if tostring(w.address)=="{addr}" then {body} end end return ""')
+
+
+def focus(addr):
+    with_window(addr, "hl.dispatch(hl.dsp.focus({window=w}))")
+
+
+def resize(addr, size):
+    with_window(addr, f"hl.dispatch(hl.dsp.window.resize("
+                      f"{{x={size[0]},y={size[1]},relative=false,window=w}}))")
+
+
+def swap_windows(a, b):
+    focus(a)
+    lua(f'local t for _,w in ipairs(hl.get_windows()) do '
+        f'if tostring(w.address)=="{b}" then t=w end end '
+        f'if t then hl.dispatch(hl.dsp.window.swap({{target=t}})) end return ""')
+
+
+def windows_on(workspace):
+    return {w["address"]: w for w in hyprctl_json("clients")
+            if w["workspace"]["id"] == workspace and not w["floating"]}
+
+
+def wait_for_new_window(workspace, before, timeout=15):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        new = set(windows_on(workspace)) - set(before)
+        if new:
+            addr = new.pop()
+            time.sleep(0.15)          # let it settle into the tree
+            return addr
+        time.sleep(0.05)
+    return None
+
+
+def spawn(command, terminal, extra):
+    # The shell is named explicitly rather than left to the terminal's default,
+    # so a pane does not change shell depending on $SHELL in whatever launched
+    # this.  `fish -C` runs the program then drops to a prompt, so quitting cava
+    # or lavat leaves a usable shell instead of closing the pane.
+    argv = ["setsid", "-f", *shlex.split(terminal), *shlex.split(extra), "fish"]
+    if command:
+        argv += ["-C", command]
+    subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def detach():
+    """Survive the death of the terminal we were launched from.
+
+    Switching layouts can mean closing that terminal, which would otherwise take
+    this script down with it half way through.  All the asking is done by the
+    time this runs, so there is nothing left to say to it.
+    """
+    if os.fork() > 0:
+        os._exit(0)
+    os.setsid()
+    null = os.open(os.devnull, os.O_RDWR)
+    for stream in (0, 1, 2):
+        os.dup2(null, stream)
+
+
+# --------------------------------------------------------------------------
+# working out what is already on the workspace
+# --------------------------------------------------------------------------
+
+def process_table():
+    """{pid: [child pids]} and {pid: full command line} for every process."""
+    out = subprocess.run(["ps", "-eo", "pid=,ppid=,args="],
+                         capture_output=True, text=True).stdout
+    children, argv = {}, {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        pid, ppid, args = int(parts[0]), int(parts[1]), parts[2]
+        children.setdefault(ppid, []).append(pid)
+        argv[pid] = args
+    return children, argv
+
+
+def tree_pids(pid, children, ignore=frozenset()):
+    found, stack = [], [pid]
+    while stack:
+        p = stack.pop()
+        if p in ignore:
+            continue
+        found.append(p)
+        stack.extend(children.get(p, []))
+    return found
+
+
+def own_subtree(children):
+    """Us and everything we spawn.  Skipped when inspecting windows: if
+    dashboard was launched from a terminal then this script -- and every `ps`
+    and `hyprctl` it runs -- sits inside that terminal's process tree, and would
+    otherwise make the window look busy."""
+    return frozenset(tree_pids(os.getpid(), children))
+
+
+def words_under(pid, children, argv):
+    """Every argument, basename'd, from a window's processes.
+
+    Arguments rather than process names, because a pane's program is not always
+    its own process: `pipes.sh` runs as `bash /usr/bin/pipes.sh`, so names alone
+    show a bare shell and the pane looks like an empty terminal.
+    """
+    return {os.path.basename(word)
+            for p in tree_pids(pid, children, own_subtree(children))
+            for word in argv.get(p, "").split()}
+
+
+def executables_under(pid, children, argv):
+    names = set()
+    for p in tree_pids(pid, children, own_subtree(children)):
+        first = argv.get(p, "").split()
+        if first:
+            names.add(os.path.basename(first[0]))
+    return names
+
+
+def adopt(wins, panes, order, children, argv, mine, terminal):
+    """Map existing windows onto panes by what is running inside them."""
+    claimed, taken = {}, set()
+
+    for name in order:
+        command = panes[name]
+        if not command:
+            continue
+        want = os.path.basename(command.split()[0])
+        for addr, win in wins.items():
+            if addr in taken:
+                continue
+            if want in words_under(win["pid"], children, argv):
+                claimed[name] = addr
+                taken.add(addr)
+                break
+
+    # Panes with no command: any terminal sitting at a prompt.  The one we were
+    # launched from always qualifies -- it is a terminal by definition -- and
+    # wins, so `dashboard` typed in a terminal adopts that terminal.
+    bare = SHELLS | {os.path.basename(shlex.split(terminal)[0])}
+    ours = {a for a, w in wins.items() if w["pid"] in mine}
+    idle = [a for a, w in wins.items() if a not in taken
+            and (a in ours
+                 or not (executables_under(w["pid"], children, argv) - bare))]
+    idle.sort(key=lambda a: a not in ours)
+    for name in order:
+        if panes[name] or name in claimed or not idle:
+            continue
+        claimed[name] = idle.pop(0)
+        taken.add(claimed[name])
+
+    return claimed, [a for a in wins if a not in taken]
+
+
+def own_ancestors():
+    """Our pid and every parent up to init -- used to find our own terminal."""
+    chain, pid = set(), os.getpid()
+    while pid > 1:
+        chain.add(pid)
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                pid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            break
+    return chain
+
+
+# --------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(description="Bring a workspace to a layout.")
+    ap.add_argument("layout", nargs="?", help="which layout from the config")
+    ap.add_argument("--list", action="store_true", help="show the layouts")
+    ap.add_argument("--delay", type=float, help="seconds between opening panes")
+    ap.add_argument("--yes", action="store_true",
+                    help="close windows without asking")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="close everything and build from scratch")
+    ap.add_argument("--workspace", type=int, help="act on another workspace")
+    ap.add_argument("--config", default=CONFIG, help="use a different config")
+    ap.add_argument("--verbose", action="store_true", help="explain each decision")
+    args = ap.parse_args()
+
+    options, layouts = load_config(args.config)
+
+    if args.list:
+        default = options.get("default", next(iter(layouts)))
+        for name, body in layouts.items():
+            print(f"{name}{' (default)' if name == default else ''}")
+            print(f"    {' '.join(body.split())}")
+        return
+
+    chosen = args.layout or options.get("default") or next(iter(layouts))
+    if chosen not in layouts:
+        die(f"no layout called '{chosen}' in {args.config}",
+            f"there is: {', '.join(layouts)}")
+
+    terminal = options.get("terminal", "kitty")
+    delay = args.delay if args.delay is not None \
+        else float(options.get("delay", 0.2))
+
+    root = binarise(parse(layouts[chosen], chosen))
+    name_panes(root)
+    panes = {n.name: n.command for n in walk(root) if n.is_leaf}
+    term_opts = {n.name: n.extra for n in walk(root) if n.is_leaf}
+    cuts = branches_top_down(root)
+    order = [root.first_leaf().name] + [c.second.first_leaf().name for c in cuts]
+
+    def say(*a):
+        if args.verbose:
+            print(*a)
+
+    # The workspace is wherever this was run from, so the same command works
+    # anywhere without configuring one.
+    mine = own_ancestors()
+    if args.workspace:
+        workspace = args.workspace
+    else:
+        here = [w for w in hyprctl_json("clients") if w["pid"] in mine]
+        workspace = here[0]["workspace"]["id"] if here \
+            else hyprctl_json("activeworkspace")["id"]
+
+    lua(f'hl.dispatch(hl.dsp.focus({{workspace="{workspace}"}}))')
+    time.sleep(0.3)
+
+    # A special workspace (scratchpad) open over this monitor keeps focus, so
+    # new windows would silently open into it instead of the layout.  Hide it.
+    for m in hyprctl_json("monitors"):
+        if m["activeWorkspace"]["id"] == workspace and m["specialWorkspace"]["id"]:
+            special = m["specialWorkspace"]["name"].replace("special:", "")
+            say(f"hiding special workspace '{special}' -- it would capture "
+                f"new windows")
+            lua(f'hl.dispatch(hl.dsp.workspace.toggle_special("{special}"))')
+            time.sleep(0.4)
+
+    existing = windows_on(workspace)
+    children, argv = process_table()
+    reuse, strays = adopt(existing, panes, order, children, argv, mine, terminal)
+    address = dict(reuse)
+
+    def confirm_and_close(addrs, reason):
+        print(f"dashboard: {reason}")
+        print(f"           closing {len(addrs)} window(s) on workspace {workspace}:")
+        for addr in addrs:
+            mark = "  <- this terminal" if existing[addr]["pid"] in mine else ""
+            print(f"             {existing[addr]['class']}: "
+                  f"{existing[addr]['title'][:52]}{mark}")
+        if not (args.yes or args.rebuild):
+            try:
+                answer = input("           go ahead? [Y/n] ").strip().lower() or "y"
+            except EOFError:
+                die("no answer available (not a terminal); pass --yes")
+            if answer not in ("y", "yes"):
+                sys.exit("dashboard: cancelled")
+        # Closing the terminal we were launched from would take this script down
+        # with it, so step out of it first.  All the asking is already done.
+        if any(existing[a]["pid"] in mine for a in addrs):
+            print("dashboard: detaching from this terminal so it can be closed")
+            detach()
+        for addr in addrs:
+            os.kill(existing[addr]["pid"], 15)
+        time.sleep(1)
+
+    # Strays go first.  They sit wedged inside the layout, so while they are
+    # still on screen the panes around them do not read as a set of clean cuts
+    # and the check below would think the whole layout had to be rebuilt.
+    if strays:
+        confirm_and_close(strays, "these windows are not part of the layout.")
+
+    # --- can what is left become the layout without reopening? --------------
+    trouble, steps = None, None
+    if args.rebuild:
+        trouble = "starting clean, as asked."
+    elif address:
+        live = windows_on(workspace)
+        current = infer_tree([live[a] for a in address.values() if a in live])
+        wanted = prune(root, set(address))
+        if current is None or shape(current) != shape(wanted):
+            trouble = (f"the windows already open are arranged differently from "
+                       f"the '{chosen}' layout, and dwindle cannot re-nest "
+                       f"windows without reopening them.")
+        else:
+            steps, trouble = plan_inserts(cuts, set(address))
+    if trouble is not None:
+        # Our own terminal survives a fresh start if it belongs in the layout --
+        # one window is always something the rest can be built around.
+        keep = {a for a in address.values() if existing[a]["pid"] in mine}
+        doomed = [a for a in address.values() if a not in keep]
+        address = {n: a for n, a in address.items() if a in keep}
+        if doomed:
+            confirm_and_close(doomed, trouble)
+        steps, _ = plan_inserts(cuts, set(address))
+
+    ws_row = next((w for w in hyprctl_json("workspaces") if w["id"] == workspace), None)
+    monitors = hyprctl_json("monitors")
+    monitor = next(m for m in monitors if m["name"] == ws_row["monitor"]) if ws_row \
+        else next(m for m in monitors if m["activeWorkspace"]["id"] == workspace)
+    geo = Geometry(monitor)
+    geo.assign(root)
+
+    # --- a pane may be sitting in another's slot ---------------------------
+    if address:
+        # A swap exchanges two windows in place, so nothing else on screen moves.
+        live = windows_on(workspace)
+        occupant = tree_leaves(infer_tree([live[a] for a in address.values()]))
+        by_addr = {addr: name for name, addr in address.items()}
+        have = [by_addr[a] for a in occupant]
+        want = tree_leaves(prune(root, set(address)))
+        for i, name in enumerate(want):
+            if have[i] == name:
+                continue
+            j = have.index(name, i + 1)
+            say(f"swapping {have[i]} and {have[j]} into place")
+            swap_windows(occupant[i], occupant[j])
+            occupant[i], occupant[j] = occupant[j], occupant[i]
+            have[i], have[j] = have[j], have[i]
+            time.sleep(0.15)
+        say(f"adopted {', '.join(sorted(address))} as-is")
+
+    def introduce(name):
+        before = windows_on(workspace)
+        spawn(panes[name], terminal, term_opts.get(name, ""))
+        addr = wait_for_new_window(workspace, before)
+        if addr is None:
+            die(f"pane '{name}' never opened")
+        return addr
+
+    if not address:
+        address[order[0]] = introduce(order[0])
+        steps, _ = plan_inserts(cuts, set(address))
+
+    # --- open the panes that are missing -----------------------------------
+    for cut, anchor_name, name, adding_second in steps:
+        anchor = address[anchor_name]
+        time.sleep(delay)
+        say(f"opening {name} beside {anchor_name}")
+        focus(anchor)
+        address[name] = new = introduce(name)
+
+        # Dwindle picks the split direction from the window's shape and the side
+        # from the cursor, so neither is guaranteed.
+        a, b = windows_on(workspace)[anchor], windows_on(workspace)[new]
+        if (a["at"][0] != b["at"][0]) != (cut.axis == "row"):
+            focus(new)
+            lua('hl.dispatch(hl.dsp.layout("togglesplit"))')
+            time.sleep(0.1)
+            a, b = windows_on(workspace)[anchor], windows_on(workspace)[new]
+
+        i = 0 if cut.axis == "row" else 1
+        if (b["at"][i] < a["at"][i]) == adding_second:
+            focus(new)
+            direction = ("r" if cut.axis == "row" else "d") if adding_second \
+                else ("l" if cut.axis == "row" else "u")
+            lua(f'hl.dispatch(hl.dsp.window.swap({{direction="{direction}"}}))')
+            time.sleep(0.1)
+
+    # --- put every boundary exactly where it belongs -----------------------
+    #
+    # Setting a ratio is not "make this window N wide".  A resize on a tiled
+    # window moves the split BOUNDARY by the difference, and the boundary always
+    # moves in the first side's favour -- so asking the right-hand window for
+    # 2058px grows the LEFT one by that much instead.  Always size the first
+    # side.  Resizing a window to the size it already has does nothing, so a
+    # layout that is already correct is left completely untouched.
+    for cut in cuts:
+        name = handle_for(cut.first, cut.axis)
+        if name is None or name not in address:
+            continue
+        want = geo.size(cut.first)
+        live = windows_on(workspace).get(address[name])
+        if live is None:
+            continue
+        # A cut owns exactly one boundary.  Sending a full size would move the
+        # other one too -- a boundary that belongs to a cut nested inside, and
+        # that a later pass would only have to put back -- so the untouched axis
+        # is sent back at the size it already has, which does nothing.
+        target = (want[0], live["size"][1]) if cut.axis == "row" \
+            else (live["size"][0], want[1])
+        if list(target) == list(live["size"]):
+            continue
+        resize(address[name], target)
+
+    focus(address[order[0]])
+
+
+if __name__ == "__main__":
+    main()
