@@ -113,6 +113,12 @@ the layout churn between the start and end states. Everything is done in place.
 - **Python 3**, standard library only.
 - **`fish`** is currently hardcoded as the shell panes are launched under.
 
+Pane names are just commands, so a layout only needs whatever it names. The
+example config uses `cava`, `lavat` and `pipes.sh`, plus `lyrics` — that one is
+[terminal-lyrics](https://github.com/mgtaco/terminal-lyrics)
+([crates.io](https://crates.io/crates/terminal-lyrics)), synced lyrics in the
+terminal. Swap any of them for something you have.
+
 ## Licence
 
 MIT — see [LICENSE](LICENSE).
