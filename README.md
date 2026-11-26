@@ -54,7 +54,8 @@ install -Dm644 layouts.conf.example ~/.config/dashboard/layouts.conf
 ```
 
 Single file, standard library only. Needs `hyprctl`, `ps`, `setsid`, and a
-terminal (`kitty` by default).
+terminal — set `terminal =` in the config. `ghostty`, `kitty`, `alacritty` and `foot` are
+known; anything else is assumed to take its command after `-e`.
 
 ## Layout syntax
 
@@ -67,7 +68,7 @@ terminal (`kitty` by default).
 | `cava` | a pane running `cava` |
 | `shell` | a pane that is just a shell prompt |
 | `cava:3` | given 3 shares of the space its parent hands out |
-| `lavat {-o font_size=5}` | extra flags for this one pane's terminal |
+| `lavat {--font-size=5}` | extra flags for this one pane's terminal |
 | `"btop -p 0"` | quote a command containing spaces |
 
 Sizes are relative to whatever sits beside them and default to 1. A group counts

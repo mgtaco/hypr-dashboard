@@ -476,12 +476,27 @@ def wait_for_new_window(workspace, before, timeout=15):
     return None
 
 
+# What each terminal needs between its own flags and the command it should run.
+# kitty and foot take the command as plain trailing arguments; the others want
+# it behind `-e`.  Ghostty on Linux may also hand new windows to one shared
+# process, which would leave every pane with the same pid and make them
+# impossible to tell apart, so each pane is told to be its own instance.
+TERMINAL_EXEC = {
+    "ghostty":   ["--gtk-single-instance=false", "-e"],
+    "alacritty": ["-e"],
+    "kitty":     [],
+    "foot":      [],
+}
+
+
 def spawn(command, terminal, extra):
     # The shell is named explicitly rather than left to the terminal's default,
     # so a pane does not change shell depending on $SHELL in whatever launched
     # this.  `fish -C` runs the program then drops to a prompt, so quitting cava
     # or lavat leaves a usable shell instead of closing the pane.
-    argv = ["setsid", "-f", *shlex.split(terminal), *shlex.split(extra), "fish"]
+    term = shlex.split(terminal)
+    before_command = TERMINAL_EXEC.get(os.path.basename(term[0]), ["-e"])
+    argv = ["setsid", "-f", *term, *shlex.split(extra), *before_command, "fish"]
     if command:
         argv += ["-C", command]
     subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -565,6 +580,14 @@ def adopt(wins, panes, order, children, argv, mine, terminal):
     """Map existing windows onto panes by what is running inside them."""
     claimed, taken = {}, set()
 
+    # Windows that share a process (a single-instance terminal such as Ghostty
+    # serving several windows) show the same processes, so there is no telling
+    # which one runs what.  Leave them unclaimed rather than guess: they are
+    # listed and asked about like any other window outside the layout.
+    pids = [w["pid"] for w in wins.values()]
+    shared = {a for a, w in wins.items() if pids.count(w["pid"]) > 1}
+    taken |= shared
+
     for name in order:
         command = panes[name]
         if not command:
@@ -593,7 +616,8 @@ def adopt(wins, panes, order, children, argv, mine, terminal):
         claimed[name] = idle.pop(0)
         taken.add(claimed[name])
 
-    return claimed, [a for a in wins if a not in taken]
+    kept = set(claimed.values())
+    return claimed, [a for a in wins if a not in kept]
 
 
 def own_ancestors():
