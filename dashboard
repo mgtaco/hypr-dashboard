@@ -108,7 +108,7 @@ TOKEN = re.compile(r"""
     | (?P<close>\])
     | (?P<size>:\s*[0-9]+(?:\.[0-9]+)?)
     | (?P<extra>\{[^}]*\})
-    | (?P<quoted>"[^"]*")
+    | (?P<quoted>"[^"]*"|'[^']*')
     | (?P<word>[^\s\[\]:{}]+)
 """, re.VERBOSE)
 
@@ -452,6 +452,12 @@ def resize(addr, size):
                       f"{{x={size[0]},y={size[1]},relative=false,window=w}}))")
 
 
+def close_window(addr):
+    # Through Hyprland, never by pid: a single-instance terminal (Ghostty)
+    # serves many windows from one process, and killing it closes all of them.
+    with_window(addr, "hl.dispatch(hl.dsp.window.close({window=w}))")
+
+
 def swap_windows(a, b):
     focus(a)
     lua(f'local t for _,w in ipairs(hl.get_windows()) do '
@@ -461,7 +467,7 @@ def swap_windows(a, b):
 
 def windows_on(workspace):
     return {w["address"]: w for w in hyprctl_json("clients")
-            if w["workspace"]["id"] == workspace and not w["floating"]}
+            if w["workspace"].get("id") == workspace and not w["floating"]}
 
 
 def wait_for_new_window(workspace, before, timeout=15):
@@ -576,7 +582,7 @@ def executables_under(pid, children, argv):
     return names
 
 
-def adopt(wins, panes, order, children, argv, mine, terminal):
+def adopt(wins, panes, order, children, argv, own, terminal):
     """Map existing windows onto panes by what is running inside them."""
     claimed, taken = {}, set()
 
@@ -586,7 +592,7 @@ def adopt(wins, panes, order, children, argv, mine, terminal):
     # listed and asked about like any other window outside the layout.
     pids = [w["pid"] for w in wins.values()]
     shared = {a for a, w in wins.items() if pids.count(w["pid"]) > 1}
-    taken |= shared
+    taken |= shared - {own}
 
     for name in order:
         command = panes[name]
@@ -594,7 +600,7 @@ def adopt(wins, panes, order, children, argv, mine, terminal):
             continue
         want = os.path.basename(command.split()[0])
         for addr, win in wins.items():
-            if addr in taken:
+            if addr in taken or addr == own:
                 continue
             if want in words_under(win["pid"], children, argv):
                 claimed[name] = addr
@@ -605,7 +611,7 @@ def adopt(wins, panes, order, children, argv, mine, terminal):
     # launched from always qualifies -- it is a terminal by definition -- and
     # wins, so `dashboard` typed in a terminal adopts that terminal.
     bare = SHELLS | {os.path.basename(shlex.split(terminal)[0])}
-    ours = {a for a, w in wins.items() if w["pid"] in mine}
+    ours = {own} & set(wins)
     idle = [a for a, w in wins.items() if a not in taken
             and (a in ours
                  or not (executables_under(w["pid"], children, argv) - bare))]
@@ -618,6 +624,22 @@ def adopt(wins, panes, order, children, argv, mine, terminal):
 
     kept = set(claimed.values())
     return claimed, [a for a in wins if a not in kept]
+
+
+def own_window(mine):
+    """The window this was typed into, or None.
+
+    Matching on pid alone is not enough: Ghostty serves every window from one
+    process, so all of them have our terminal's pid.  The focused window is
+    where the command was just typed, so prefer it; otherwise take the only
+    window in our process tree, if there is exactly one.
+    """
+    active = hyprctl_json("activewindow") or {}
+    if active.get("pid") in mine and active["workspace"].get("id"):
+        return active["address"]
+    here = [w for w in hyprctl_json("clients") if w["pid"] in mine
+            and w["workspace"].get("id")]
+    return here[0]["address"] if len(here) == 1 else None
 
 
 def own_ancestors():
@@ -681,10 +703,11 @@ def main():
     # The workspace is wherever this was run from, so the same command works
     # anywhere without configuring one.
     mine = own_ancestors()
+    own = own_window(mine)
     if args.workspace:
         workspace = args.workspace
     else:
-        here = [w for w in hyprctl_json("clients") if w["pid"] in mine]
+        here = [w for w in hyprctl_json("clients") if w["address"] == own]
         workspace = here[0]["workspace"]["id"] if here \
             else hyprctl_json("activeworkspace")["id"]
 
@@ -694,7 +717,7 @@ def main():
     # A special workspace (scratchpad) open over this monitor keeps focus, so
     # new windows would silently open into it instead of the layout.  Hide it.
     for m in hyprctl_json("monitors"):
-        if m["activeWorkspace"]["id"] == workspace and m["specialWorkspace"]["id"]:
+        if m["activeWorkspace"].get("id") == workspace and m["specialWorkspace"].get("name"):
             special = m["specialWorkspace"]["name"].replace("special:", "")
             say(f"hiding special workspace '{special}' -- it would capture "
                 f"new windows")
@@ -703,14 +726,14 @@ def main():
 
     existing = windows_on(workspace)
     children, argv = process_table()
-    reuse, strays = adopt(existing, panes, order, children, argv, mine, terminal)
+    reuse, strays = adopt(existing, panes, order, children, argv, own, terminal)
     address = dict(reuse)
 
     def confirm_and_close(addrs, reason):
         print(f"dashboard: {reason}")
         print(f"           closing {len(addrs)} window(s) on workspace {workspace}:")
         for addr in addrs:
-            mark = "  <- this terminal" if existing[addr]["pid"] in mine else ""
+            mark = "  <- this terminal" if addr == own else ""
             print(f"             {existing[addr]['class']}: "
                   f"{existing[addr]['title'][:52]}{mark}")
         if not (args.yes or args.rebuild):
@@ -722,11 +745,11 @@ def main():
                 sys.exit("dashboard: cancelled")
         # Closing the terminal we were launched from would take this script down
         # with it, so step out of it first.  All the asking is already done.
-        if any(existing[a]["pid"] in mine for a in addrs):
+        if own in addrs:
             print("dashboard: detaching from this terminal so it can be closed")
             detach()
         for addr in addrs:
-            os.kill(existing[addr]["pid"], 15)
+            close_window(addr)
         time.sleep(1)
 
     # Strays go first.  They sit wedged inside the layout, so while they are
@@ -752,17 +775,17 @@ def main():
     if trouble is not None:
         # Our own terminal survives a fresh start if it belongs in the layout --
         # one window is always something the rest can be built around.
-        keep = {a for a in address.values() if existing[a]["pid"] in mine}
+        keep = {a for a in address.values() if a == own}
         doomed = [a for a in address.values() if a not in keep]
         address = {n: a for n, a in address.items() if a in keep}
         if doomed:
             confirm_and_close(doomed, trouble)
         steps, _ = plan_inserts(cuts, set(address))
 
-    ws_row = next((w for w in hyprctl_json("workspaces") if w["id"] == workspace), None)
+    ws_row = next((w for w in hyprctl_json("workspaces") if w.get("id") == workspace), None)
     monitors = hyprctl_json("monitors")
     monitor = next(m for m in monitors if m["name"] == ws_row["monitor"]) if ws_row \
-        else next(m for m in monitors if m["activeWorkspace"]["id"] == workspace)
+        else next(m for m in monitors if m["activeWorkspace"].get("id") == workspace)
     geo = Geometry(monitor)
     geo.assign(root)
 
